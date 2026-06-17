@@ -24,10 +24,16 @@ class Mailer {
       return;
     }
     try {
+      const connectionTimeoutMs = Number(smtp.connectionTimeoutMs) || 10000;
+      const greetingTimeoutMs = Number(smtp.greetingTimeoutMs) || 10000;
+      const socketTimeoutMs = Number(smtp.socketTimeoutMs) || 15000;
       this.transporter = nodemailer.createTransport({
         host: smtp.host,
         port: Number(smtp.port),
         secure: Number(smtp.port) === 465,
+        connectionTimeout: connectionTimeoutMs,
+        greetingTimeout: greetingTimeoutMs,
+        socketTimeout: socketTimeoutMs,
         auth: {
           user: smtp.user,
           pass: smtp.pass,

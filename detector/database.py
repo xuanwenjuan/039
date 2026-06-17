@@ -1,22 +1,193 @@
 import sqlite3
 import os
 import json
+import threading
+import queue
+import time
+import atexit
 from datetime import datetime
 from .config import Config
 
 
 class AlertDatabase:
+    _writer_thread = None
+    _write_queue = None
+    _write_thread_started = False
+    _instance_refs = []
+
+    @classmethod
+    def _ensure_writer_thread(cls):
+        if cls._writer_thread is not None and cls._writer_thread.is_alive():
+            return
+        cls._write_queue = queue.Queue(maxsize=5000)
+        cls._writer_thread = threading.Thread(target=cls._writer_loop, daemon=True)
+        cls._writer_thread.start()
+        cls._write_thread_started = True
+        atexit.register(cls._stop_writer_thread)
+
+    @classmethod
+    def _stop_writer_thread(cls):
+        if cls._write_queue is not None:
+            try:
+                cls._write_queue.put(("__STOP__", None, None))
+            except Exception:
+                pass
+        if cls._writer_thread:
+            cls._writer_thread.join(timeout=5.0)
+        cls._writer_thread = None
+        for inst in cls._instance_refs:
+            try:
+                if inst._conn:
+                    inst._conn.close()
+            except Exception:
+                pass
+            inst._conn = None
+        cls._instance_refs.clear()
+
+    @classmethod
+    def _writer_loop(cls):
+        conn = None
+        try:
+            conn = sqlite3.connect(Config.DB_PATH, timeout=30.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("BEGIN")
+            pending_count = 0
+            last_commit = time.time()
+
+            while True:
+                try:
+                    item = cls._write_queue.get(timeout=0.2)
+                except queue.Empty:
+                    if pending_count > 0 and (time.time() - last_commit) > 0.3:
+                        try:
+                            conn.execute("COMMIT")
+                            conn.execute("BEGIN")
+                        except Exception as e:
+                            print(f"[DB] commit error: {e}")
+                            try:
+                                conn.execute("ROLLBACK")
+                            except Exception:
+                                pass
+                            try:
+                                conn.execute("BEGIN")
+                            except Exception:
+                                pass
+                        pending_count = 0
+                        last_commit = time.time()
+                    continue
+
+                if item and isinstance(item, tuple) and item[0] == "__STOP__":
+                    try:
+                        conn.execute("COMMIT")
+                    except Exception:
+                        pass
+                    break
+
+                if not item or len(item) < 2:
+                    continue
+                sql, params, result_slot = item
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute(sql, params or ())
+                    lastrowid = cursor.lastrowid
+                    rowcount = cursor.rowcount
+                    pending_count += 1
+                    need_commit = (
+                        pending_count >= 50
+                        or (time.time() - last_commit) > 0.5
+                        or (result_slot is not None)
+                    )
+                    if need_commit:
+                        conn.execute("COMMIT")
+                        conn.execute("BEGIN")
+                        pending_count = 0
+                        last_commit = time.time()
+                    if result_slot is not None:
+                        try:
+                            result_slot["ok"] = True
+                            result_slot["lastrowid"] = lastrowid
+                            result_slot["rowcount"] = rowcount
+                        except Exception:
+                            pass
+                except Exception as e:
+                    print(f"[DB] write error (retry once): {e}")
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    try:
+                        conn.execute("BEGIN")
+                        cursor = conn.cursor()
+                        cursor.execute(sql, params or ())
+                        lastrowid = cursor.lastrowid
+                        rowcount = cursor.rowcount
+                        conn.execute("COMMIT")
+                        conn.execute("BEGIN")
+                        pending_count = 0
+                        last_commit = time.time()
+                        if result_slot is not None:
+                            result_slot["ok"] = True
+                            result_slot["lastrowid"] = lastrowid
+                            result_slot["rowcount"] = rowcount
+                    except Exception as e2:
+                        print(f"[DB] write retry failed: {e2}")
+                        if result_slot is not None:
+                            result_slot["ok"] = False
+                            result_slot["error"] = str(e2)
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def __init__(self, db_path=None):
         self.db_path = db_path or Config.DB_PATH
-        self._conn = None
+        self._local = threading.local()
         Config.ensure_dirs()
+        AlertDatabase._ensure_writer_thread()
+        AlertDatabase._instance_refs.append(self)
         self._init_db()
 
     def _get_conn(self):
-        if self._conn is None:
-            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-        return self._conn
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA temp_store=MEMORY")
+            except Exception:
+                pass
+            self._local.conn = conn
+        return conn
+
+    def _execute_write(self, sql, params=None, need_result=True):
+        AlertDatabase._ensure_writer_thread()
+        if not AlertDatabase._write_thread_started or AlertDatabase._write_queue is None:
+            conn = self._get_conn()
+            cur = conn.cursor()
+            cur.execute(sql, params or ())
+            conn.commit()
+            return {"lastrowid": cur.lastrowid, "rowcount": cur.rowcount}
+        result_slot = {"ok": False} if need_result else None
+        AlertDatabase._write_queue.put((sql, params or (), result_slot))
+        if need_result:
+            deadline = time.time() + 30.0
+            while time.time() < deadline:
+                if result_slot.get("ok"):
+                    return result_slot
+                if result_slot.get("error"):
+                    raise RuntimeError(result_slot["error"])
+                time.sleep(0.01)
+            return result_slot
+        return None
 
     def _column_exists(self, table, column):
         conn = self._get_conn()
@@ -115,14 +286,12 @@ class AlertDatabase:
         spectrogram_path=None,
         node_id=None,
     ):
-        conn = self._get_conn()
-        cursor = conn.cursor()
         now = datetime.now().isoformat(timespec="seconds")
         recent_json = json.dumps(recent_similarities) if isinstance(recent_similarities, list) else recent_similarities
         fingerprint_payload = json.dumps(fingerprint_json, ensure_ascii=False) if isinstance(fingerprint_json, (dict, list)) else fingerprint_json
         network_payload = json.dumps(network_json, ensure_ascii=False) if isinstance(network_json, (dict, list)) else network_json
 
-        cursor.execute("""
+        sql = """
             INSERT INTO alerts (
                 timestamp, similarity, threshold, recent_similarities,
                 process_tree_json, process_count,
@@ -131,16 +300,17 @@ class AlertDatabase:
                 collab_peer_count, collab_note,
                 network_json, network_count, spectrogram_path, node_id
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
+        """
+        params = (
             now, similarity, threshold, recent_json,
             process_tree_json, process_count,
             category_key, category_label, fingerprint_payload,
             severity, collab_decision, collab_peer_agreement,
             collab_peer_count, collab_note,
             network_payload, network_count, spectrogram_path, node_id,
-        ))
-        conn.commit()
-        return cursor.lastrowid
+        )
+        result = self._execute_write(sql, params, need_result=True)
+        return int(result.get("lastrowid") or 0)
 
     def insert_metric(
         self,
@@ -153,21 +323,20 @@ class AlertDatabase:
         state=None,
         severity=None,
     ):
-        conn = self._get_conn()
-        cursor = conn.cursor()
         now = datetime.now().isoformat(timespec="seconds")
-        cursor.execute("""
+        sql = """
             INSERT INTO metrics (timestamp, similarity, is_baseline_period, is_anomaly,
                                 is_idle, cpu_percent, disk_kbps, state, severity)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
+        """
+        params = (
             now, similarity,
             1 if is_baseline_period else 0,
             1 if is_anomaly else 0,
             1 if is_idle else 0,
             cpu_percent, disk_kbps, state, severity,
-        ))
-        conn.commit()
+        )
+        self._execute_write(sql, params, need_result=False)
 
     def query_alerts(self, limit=100, offset=0, acknowledged=None, category=None, severity=None):
         conn = self._get_conn()
@@ -202,23 +371,15 @@ class AlertDatabase:
         return [dict(r) for r in rows]
 
     def acknowledge_alert(self, alert_id):
-        conn = self._get_conn()
-        cursor = conn.cursor()
         now = datetime.now().isoformat(timespec="seconds")
-        cursor.execute("""
-            UPDATE alerts SET acknowledged = 1, acknowledged_at = ? WHERE id = ?
-        """, (now, alert_id))
-        conn.commit()
-        return cursor.rowcount > 0
+        sql = "UPDATE alerts SET acknowledged = 1, acknowledged_at = ? WHERE id = ?"
+        result = self._execute_write(sql, (now, alert_id), need_result=True)
+        return int(result.get("rowcount") or 0) > 0
 
     def update_spectrogram_path(self, alert_id, spectrogram_path):
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE alerts SET spectrogram_path = ? WHERE id = ?
-        """, (spectrogram_path, alert_id))
-        conn.commit()
-        return cursor.rowcount > 0
+        sql = "UPDATE alerts SET spectrogram_path = ? WHERE id = ?"
+        result = self._execute_write(sql, (spectrogram_path, alert_id), need_result=True)
+        return int(result.get("rowcount") or 0) > 0
 
     def get_last_alert(self):
         alerts = self.query_alerts(limit=1)
@@ -279,6 +440,10 @@ class AlertDatabase:
         return {row[0]: row[1] for row in cursor.fetchall()}
 
     def close(self):
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+        conn = getattr(self._local, "conn", None)
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None

@@ -5,7 +5,159 @@ const cors = require("cors");
 const readline = require("readline");
 const Database = require("better-sqlite3");
 const chokidar = require("chokidar");
+const { Worker, isMainThread, parentPort, workerData } = require("worker_threads");
 const Mailer = require("./mailer");
+
+class MailWorkerPool {
+  constructor(config, size = 2) {
+    this.config = config;
+    this.size = size;
+    this._workers = [];
+    this._queue = [];
+    this._busy = new Set();
+    this._init();
+  }
+
+  _init() {
+    for (let i = 0; i < this.size; i++) {
+      const worker = new Worker(__filename, {
+        workerData: { mailConfig: this.config, workerIndex: i },
+      });
+      worker.on("message", (msg) => {
+        if (msg && msg.type === "done") {
+          this._busy.delete(worker);
+          this._drain();
+        }
+      });
+      worker.on("error", (err) => {
+        console.error(`[MailPool] worker error: ${err.message}`);
+        this._busy.delete(worker);
+        this._drain();
+      });
+      worker.on("exit", (code) => {
+        this._busy.delete(worker);
+        const idx = this._workers.indexOf(worker);
+        if (idx >= 0) this._workers.splice(idx, 1);
+        if (code !== 0) {
+          console.warn(`[MailPool] worker exited code=${code}, respawning`);
+          this._respawn();
+        }
+        this._drain();
+      });
+      this._workers.push(worker);
+    }
+  }
+
+  _respawn() {
+    if (this._workers.length >= this.size) return;
+    const need = this.size - this._workers.length;
+    for (let i = 0; i < need; i++) {
+      try {
+        const worker = new Worker(__filename, {
+          workerData: { mailConfig: this.config, workerIndex: i },
+        });
+        worker.on("message", (msg) => {
+          if (msg && msg.type === "done") {
+            this._busy.delete(worker);
+            this._drain();
+          }
+        });
+        worker.on("error", (err) => {
+          console.error(`[MailPool] worker error: ${err.message}`);
+          this._busy.delete(worker);
+          this._drain();
+        });
+        this._workers.push(worker);
+      } catch (e) {
+        console.error(`[MailPool] respawn failed: ${e.message}`);
+      }
+    }
+  }
+
+  submit(alert) {
+    if (!this._workers.length) {
+      console.warn("[MailPool] no workers available, skip mail");
+      return false;
+    }
+    this._queue.push(alert);
+    setImmediate(() => this._drain());
+    return true;
+  }
+
+  _drain() {
+    while (this._queue.length > 0) {
+      let idle = null;
+      for (const w of this._workers) {
+        if (!this._busy.has(w)) {
+          idle = w;
+          break;
+        }
+      }
+      if (!idle) break;
+      const alert = this._queue.shift();
+      this._busy.add(idle);
+      try {
+        idle.postMessage({ type: "send", alert });
+      } catch (e) {
+        console.error(`[MailPool] postMessage failed: ${e.message}`);
+        this._busy.delete(idle);
+      }
+    }
+  }
+
+  get queueLength() {
+    return this._queue.length;
+  }
+
+  get busyCount() {
+    return this._busy.size;
+  }
+
+  async terminate() {
+    for (const w of this._workers) {
+      try {
+        await w.terminate();
+      } catch (_) {}
+    }
+    this._workers = [];
+    this._busy.clear();
+  }
+}
+
+async function runMailWorker() {
+  const mailCfg = (workerData && workerData.mailConfig) || {};
+  const idx = (workerData && workerData.workerIndex) || 0;
+  let mailer;
+  try {
+    mailer = new Mailer(mailCfg);
+  } catch (e) {
+    console.error(`[MailWorker#${idx}] init failed: ${e.message}`);
+    return;
+  }
+  if (!mailer.enabled) {
+    console.log(`[MailWorker#${idx}] mail disabled in config`);
+  }
+  parentPort.on("message", async (msg) => {
+    if (!msg || msg.type !== "send") return;
+    try {
+      await mailer.sendAlert(msg.alert);
+    } catch (e) {
+      console.error(`[MailWorker#${idx}] sendAlert error: ${e.message}`);
+    } finally {
+      try {
+        parentPort.postMessage({ type: "done", id: msg.alert && msg.alert.id });
+      } catch (_) {}
+    }
+  });
+}
+
+if (!isMainThread) {
+  runMailWorker().catch((e) => {
+    console.error(`[MailWorker] fatal: ${e.message}`);
+    process.exit(1);
+  });
+  return;
+}
 
 const BASE_DIR = path.resolve(__dirname, "..");
 const DEFAULT_DB_PATH = path.join(BASE_DIR, "data", "alerts.db");
@@ -66,6 +218,7 @@ function safeJsonParse(str, fallback = null) {
 
 let db = openDatabase();
 const mailer = new Mailer(config.mail || {});
+const mailPool = new MailWorkerPool(config.mail || {}, 2);
 let lastMaxAlertId = 0;
 
 function getLastAlertId() {
@@ -88,7 +241,7 @@ function fetchNewAlerts(sinceId) {
   }
 }
 
-async function processNewAlerts() {
+function processNewAlerts() {
   const newOnes = fetchNewAlerts(lastMaxAlertId);
   for (const alert of newOnes) {
     lastMaxAlertId = Math.max(lastMaxAlertId, alert.id);
@@ -98,7 +251,13 @@ async function processNewAlerts() {
         `sim=${Number(alert.similarity).toFixed(4)} 分类=${cat}`
     );
     if (mailer.enabled) {
-      await mailer.sendAlert(alert);
+      const queued = mailPool.submit(alert);
+      if (queued) {
+        console.log(
+          `[Server] 告警邮件已提交至异步池 ID=${alert.id} ` +
+            `(队列=${mailPool.queueLength}, 忙碌=${mailPool.busyCount})`
+        );
+      }
     }
   }
   return newOnes.length;
@@ -120,15 +279,15 @@ const watcher = chokidar.watch(path.dirname(DB_PATH), {
   depth: 0,
 });
 
-watcher.on("all", async (event, filePath) => {
+watcher.on("all", (event, filePath) => {
   if (!filePath || path.basename(filePath) !== path.basename(DB_PATH)) return;
   tryReopenDb();
-  await processNewAlerts();
+  processNewAlerts();
 });
 
-setInterval(async () => {
+setInterval(() => {
   tryReopenDb();
-  const count = await processNewAlerts();
+  const count = processNewAlerts();
   if (count > 0) console.log(`[Server] (轮询) 处理了 ${count} 条新告警`);
 }, POLL_MS);
 
@@ -144,6 +303,11 @@ app.get("/api/health", (req, res) => {
     dbOpened: !!db,
     mailEnabled: mailer.enabled,
     lastMaxAlertId,
+    mailPool: {
+      workers: mailPool.size,
+      queueLength: mailPool.queueLength,
+      busyCount: mailPool.busyCount,
+    },
   });
 });
 
@@ -322,8 +486,16 @@ app.post("/api/alerts/test-email", async (req, res) => {
       },
     ]),
   };
-  const ok = await mailer.sendAlert(fake);
-  res.json({ ok, mailEnabled: mailer.enabled });
+  const timeoutMs = 30000;
+  const timeoutPromise = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error(`SMTP timeout after ${timeoutMs}ms`)), timeoutMs)
+  );
+  try {
+    const ok = await Promise.race([mailer.sendAlert(fake), timeoutPromise]);
+    res.json({ ok, mailEnabled: mailer.enabled, mode: "direct-test" });
+  } catch (e) {
+    res.json({ ok: false, mailEnabled: mailer.enabled, error: e.message });
+  }
 });
 
 const PORT = (config.http && config.http.port) || 8080;
@@ -346,11 +518,16 @@ app.listen(PORT, HOST, () => {
   console.log(`==============================================\n`);
 });
 
-process.on("SIGINT", () => {
+process.on("SIGINT", async () => {
   console.log("\n[Server] 收到 SIGINT，正在退出...");
+  try {
+    if (mailPool) await mailPool.terminate();
+  } catch (_) {}
   try {
     if (db) db.close();
   } catch (_) {}
-  watcher.close();
+  try {
+    watcher.close();
+  } catch (_) {}
   process.exit(0);
 });
