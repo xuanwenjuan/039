@@ -1,0 +1,25 @@
+{
+  "http": {
+    "host": "127.0.0.1",
+    "port": 8080
+  },
+  "database": {
+    "path": "../data/alerts.db",
+    "pollIntervalMs": 1000
+  },
+  "mail": {
+    "enabled": false,
+    "cooldownMinutes": 1,
+    "recipients": [
+      "admin@example.com"
+    ],
+    "smtp": {
+      "host": "smtp.example.com",
+      "port": 587,
+      "user": "alert@example.com",
+      "pass": "your-smtp-password",
+      "from": "Acoustic Detector <alert@example.com>",
+      "rejectUnauthorized": true
+    }
+  }
+}

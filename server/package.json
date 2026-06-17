@@ -1,0 +1,17 @@
+{
+  "name": "acoustic-detector-server",
+  "version": "1.0.0",
+  "description": "音频侧信道异常检测 - Node.js后端服务（SQLite变更监听 + SMTP邮件告警）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^9.4.0",
+    "chokidar": "^3.5.3",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "nodemailer": "^6.9.8"
+  }
+}
