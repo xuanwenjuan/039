@@ -68,7 +68,11 @@ class Mailer {
 
     const categoryLabel = alert.category_label || alert.category_key || "未知异常";
     const categoryKey = alert.category_key || "unknown";
-    const subject = `[ALERT][${categoryKey}] 音频侧信道检测异常 - ID:${alert.id} ${alert.timestamp}`;
+    const severityLabel = alert.severity || "warning";
+    const severityBadge = severityLabel === "critical" ? "🔴 严重" : severityLabel === "info" ? "🔵 信息" : "🟡 警告";
+    const collabDecision = alert.collab_decision || "";
+    const collabNote = alert.collab_note || "";
+    const subject = `[${severityLabel.toUpperCase()}][${categoryKey}] 音频侧信道检测异常 - ID:${alert.id} ${alert.timestamp}`;
 
     let processList = "（空）";
     try {
@@ -108,15 +112,20 @@ class Mailer {
 
     const html = `
       <div style="font-family: Arial, sans-serif; max-width: 900px;">
-        <h2 style="color:#c0392b;">⚠ 音频侧信道异常检测告警</h2>
+        <h2 style="color:#c0392b;">⚠ 音频侧信道异常检测告警 ${severityBadge}</h2>
         <table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse;">
           <tr><td><b>告警ID</b></td><td>${alert.id}</td></tr>
           <tr><td><b>时间</b></td><td>${alert.timestamp}</td></tr>
           <tr><td><b>相似度</b></td><td><b style="color:#c0392b;">${Number(alert.similarity).toFixed(4)}</b></td></tr>
           <tr><td><b>阈值</b></td><td>${Number(alert.threshold).toFixed(4)}</td></tr>
+          <tr><td><b>严重度</b></td><td><b style="color:#c0392b;">${severityBadge} (${severityLabel})</b></td></tr>
           <tr><td><b>分类</b></td><td><b style="color:#c0392b;">${categoryLabel} (${categoryKey})</b></td></tr>
+          ${collabDecision ? `<tr><td><b>协同判决</b></td><td>${collabDecision}${collabNote ? " (" + collabNote + ")" : ""}</td></tr>` : ""}
+          ${alert.collab_peer_agreement !== undefined && alert.collab_peer_agreement !== null ? `<tr><td><b>对端匹配度</b></td><td>${Number(alert.collab_peer_agreement).toFixed(4)}</td></tr>` : ""}
           <tr><td><b>最近窗口</b></td><td><code>${recent}</code></td></tr>
           <tr><td><b>进程数量</b></td><td>${alert.process_count || 0}</td></tr>
+          <tr><td><b>可疑网络连接</b></td><td>${alert.network_count || 0}</td></tr>
+          ${alert.spectrogram_path ? `<tr><td><b>频谱图</b></td><td>${alert.spectrogram_path}</td></tr>` : ""}
         </table>
         ${fingerprintHtml}
 
@@ -134,9 +143,11 @@ class Mailer {
 告警ID: ${alert.id}
 时间: ${alert.timestamp}
 相似度: ${Number(alert.similarity).toFixed(4)} / 阈值: ${Number(alert.threshold).toFixed(4)}
+严重度: ${severityLabel}
 分类: ${categoryLabel} (${categoryKey})
-进程数: ${alert.process_count || 0}
-${fingerprintText}
+${collabDecision ? `协同判决: ${collabDecision}${collabNote ? " (" + collabNote + ")" : ""}\n` : ""}${alert.collab_peer_agreement !== undefined && alert.collab_peer_agreement !== null ? `对端匹配度: ${Number(alert.collab_peer_agreement).toFixed(4)}\n` : ""}进程数: ${alert.process_count || 0}
+可疑网络连接: ${alert.network_count || 0}
+${alert.spectrogram_path ? `频谱图: ${alert.spectrogram_path}\n` : ""}${fingerprintText}
 Top 进程:
 ${processList}
 `.trim();

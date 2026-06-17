@@ -151,17 +151,26 @@ app.get("/api/alerts", (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 100, 500);
   const offset = Number(req.query.offset) || 0;
   const category = req.query.category || null;
+  const severity = req.query.severity || null;
   if (!db) return res.json([]);
   try {
     let sql = `SELECT id, timestamp, similarity, threshold, recent_similarities,
-                      category_key, category_label,
-                      process_count, acknowledged, acknowledged_at, created_at
+                      category_key, category_label, severity,
+                      collab_decision, collab_peer_agreement, collab_peer_count,
+                      process_count, network_count, spectrogram_path,
+                      acknowledged, acknowledged_at, created_at
                FROM alerts`;
     const params = [];
+    const conds = [];
     if (category) {
-      sql += " WHERE category_key = ?";
+      conds.push("category_key = ?");
       params.push(category);
     }
+    if (severity) {
+      conds.push("severity = ?");
+      params.push(severity);
+    }
+    if (conds.length) sql += " WHERE " + conds.join(" AND ");
     sql += " ORDER BY id DESC LIMIT ? OFFSET ?";
     params.push(limit, offset);
     const rows = db.prepare(sql).all(...params);
@@ -186,6 +195,7 @@ app.get("/api/alerts/:id", (req, res) => {
       process_tree: safeJsonParse(row.process_tree_json),
       recent_similarities_parsed: safeJsonParse(row.recent_similarities, []),
       fingerprint: safeJsonParse(row.fingerprint_json),
+      network_connections: safeJsonParse(row.network_json),
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -207,6 +217,22 @@ app.get("/api/stats", (req, res) => {
     const categories = {};
     for (const r of catRows) categories[r.key] = r.c;
 
+    const sevRows = db
+      .prepare(
+        "SELECT COALESCE(severity, 'warning') AS key, COUNT(*) AS c FROM alerts GROUP BY severity"
+      )
+      .all();
+    const severities = {};
+    for (const r of sevRows) severities[r.key] = r.c;
+
+    const decRows = db
+      .prepare(
+        "SELECT COALESCE(collab_decision, 'unknown') AS key, COUNT(*) AS c FROM alerts GROUP BY collab_decision"
+      )
+      .all();
+    const decisions = {};
+    for (const r of decRows) decisions[r.key] = r.c;
+
     const simRows = db
       .prepare(
         `SELECT similarity FROM metrics
@@ -226,6 +252,8 @@ app.get("/api/stats", (req, res) => {
       unacknowledged: unack,
       lastAlert: last || null,
       categories,
+      severities,
+      decisions,
       idle_samples: idleCount,
       similarity: {
         count: sims.length,
@@ -307,6 +335,7 @@ app.listen(PORT, HOST, () => {
   console.log(`  健康检查:       GET  http://${HOST}:${PORT}/api/health`);
   console.log(`  告警列表:       GET  http://${HOST}:${PORT}/api/alerts?limit=50`);
   console.log(`  按分类过滤:     GET  http://${HOST}:${PORT}/api/alerts?category=ransomware`);
+  console.log(`  按严重度过滤:   GET  http://${HOST}:${PORT}/api/alerts?severity=critical`);
   console.log(`  告警详情:       GET  http://${HOST}:${PORT}/api/alerts/<id>`);
   console.log(`  统计信息:       GET  http://${HOST}:${PORT}/api/stats`);
   console.log(`  JSONL 日志:     GET  http://${HOST}:${PORT}/api/logs?limit=200&event=alert`);

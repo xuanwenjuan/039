@@ -65,10 +65,21 @@ class AlertDatabase:
         self._ensure_column("alerts", "category_label", "TEXT")
         self._ensure_column("alerts", "fingerprint_json", "TEXT")
 
+        self._ensure_column("alerts", "severity", "TEXT DEFAULT 'warning'")
+        self._ensure_column("alerts", "collab_decision", "TEXT")
+        self._ensure_column("alerts", "collab_peer_agreement", "REAL")
+        self._ensure_column("alerts", "collab_peer_count", "INTEGER DEFAULT 0")
+        self._ensure_column("alerts", "collab_note", "TEXT")
+        self._ensure_column("alerts", "network_json", "TEXT")
+        self._ensure_column("alerts", "network_count", "INTEGER DEFAULT 0")
+        self._ensure_column("alerts", "spectrogram_path", "TEXT")
+        self._ensure_column("alerts", "node_id", "TEXT")
+
         self._ensure_column("metrics", "is_idle", "INTEGER DEFAULT 0")
         self._ensure_column("metrics", "cpu_percent", "REAL")
         self._ensure_column("metrics", "disk_kbps", "REAL")
         self._ensure_column("metrics", "state", "TEXT")
+        self._ensure_column("metrics", "severity", "TEXT")
 
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_alerts_timestamp ON alerts(timestamp)
@@ -78,6 +89,9 @@ class AlertDatabase:
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_alerts_category ON alerts(category_key)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity)
         """)
         conn.commit()
 
@@ -91,21 +105,39 @@ class AlertDatabase:
         category_key=None,
         category_label=None,
         fingerprint_json=None,
+        severity="warning",
+        collab_decision=None,
+        collab_peer_agreement=None,
+        collab_peer_count=None,
+        collab_note=None,
+        network_json=None,
+        network_count=None,
+        spectrogram_path=None,
+        node_id=None,
     ):
         conn = self._get_conn()
         cursor = conn.cursor()
         now = datetime.now().isoformat(timespec="seconds")
         recent_json = json.dumps(recent_similarities) if isinstance(recent_similarities, list) else recent_similarities
         fingerprint_payload = json.dumps(fingerprint_json, ensure_ascii=False) if isinstance(fingerprint_json, (dict, list)) else fingerprint_json
+        network_payload = json.dumps(network_json, ensure_ascii=False) if isinstance(network_json, (dict, list)) else network_json
+
         cursor.execute("""
-            INSERT INTO alerts (timestamp, similarity, threshold, recent_similarities,
-                               process_tree_json, process_count,
-                               category_key, category_label, fingerprint_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO alerts (
+                timestamp, similarity, threshold, recent_similarities,
+                process_tree_json, process_count,
+                category_key, category_label, fingerprint_json,
+                severity, collab_decision, collab_peer_agreement,
+                collab_peer_count, collab_note,
+                network_json, network_count, spectrogram_path, node_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             now, similarity, threshold, recent_json,
             process_tree_json, process_count,
             category_key, category_label, fingerprint_payload,
+            severity, collab_decision, collab_peer_agreement,
+            collab_peer_count, collab_note,
+            network_payload, network_count, spectrogram_path, node_id,
         ))
         conn.commit()
         return cursor.lastrowid
@@ -119,24 +151,25 @@ class AlertDatabase:
         cpu_percent=None,
         disk_kbps=None,
         state=None,
+        severity=None,
     ):
         conn = self._get_conn()
         cursor = conn.cursor()
         now = datetime.now().isoformat(timespec="seconds")
         cursor.execute("""
             INSERT INTO metrics (timestamp, similarity, is_baseline_period, is_anomaly,
-                                is_idle, cpu_percent, disk_kbps, state)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                is_idle, cpu_percent, disk_kbps, state, severity)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             now, similarity,
             1 if is_baseline_period else 0,
             1 if is_anomaly else 0,
             1 if is_idle else 0,
-            cpu_percent, disk_kbps, state,
+            cpu_percent, disk_kbps, state, severity,
         ))
         conn.commit()
 
-    def query_alerts(self, limit=100, offset=0, acknowledged=None, category=None):
+    def query_alerts(self, limit=100, offset=0, acknowledged=None, category=None, severity=None):
         conn = self._get_conn()
         cursor = conn.cursor()
         sql = "SELECT * FROM alerts"
@@ -148,6 +181,9 @@ class AlertDatabase:
         if category:
             conds.append("category_key = ?")
             params.append(category)
+        if severity:
+            conds.append("severity = ?")
+            params.append(severity)
         if conds:
             sql += " WHERE " + " AND ".join(conds)
         sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
@@ -175,11 +211,27 @@ class AlertDatabase:
         conn.commit()
         return cursor.rowcount > 0
 
+    def update_spectrogram_path(self, alert_id, spectrogram_path):
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE alerts SET spectrogram_path = ? WHERE id = ?
+        """, (spectrogram_path, alert_id))
+        conn.commit()
+        return cursor.rowcount > 0
+
     def get_last_alert(self):
         alerts = self.query_alerts(limit=1)
         return alerts[0] if alerts else None
 
-    def get_alerts_count(self, acknowledged=None, category=None):
+    def get_alert_by_id(self, alert_id):
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+    def get_alerts_count(self, acknowledged=None, category=None, severity=None):
         conn = self._get_conn()
         cursor = conn.cursor()
         sql = "SELECT COUNT(*) FROM alerts"
@@ -191,6 +243,9 @@ class AlertDatabase:
         if category:
             conds.append("category_key = ?")
             params.append(category)
+        if severity:
+            conds.append("severity = ?")
+            params.append(severity)
         if conds:
             sql += " WHERE " + " AND ".join(conds)
         cursor.execute(sql, params)
@@ -202,6 +257,24 @@ class AlertDatabase:
         cursor.execute("""
             SELECT COALESCE(category_key, 'unknown') AS key, COUNT(*) AS c
             FROM alerts GROUP BY category_key
+        """)
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+    def get_severity_counts(self):
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT COALESCE(severity, 'warning') AS key, COUNT(*) AS c
+            FROM alerts GROUP BY severity
+        """)
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+    def get_decision_counts(self):
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT COALESCE(collab_decision, 'unknown') AS key, COUNT(*) AS c
+            FROM alerts GROUP BY collab_decision
         """)
         return {row[0]: row[1] for row in cursor.fetchall()}
 

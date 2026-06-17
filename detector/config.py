@@ -4,6 +4,7 @@ import os
 class Config:
     BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     DATA_DIR = os.path.join(BASE_DIR, "data")
+    EXPORT_DIR = os.path.join(DATA_DIR, "exports")
 
     SAMPLE_RATE = 44100
     CHANNELS = 2
@@ -43,6 +44,22 @@ class Config:
         "unknown": "未知异常",
     }
 
+    ALERT_SEVERITY = {
+        "info": "信息",
+        "warning": "警告",
+        "critical": "严重",
+    }
+
+    COLLAB_PORT = 5555
+    COLLAB_PUB_PORT = 5556
+    COLLAB_PEER_SYNC_THRESHOLD = 0.85
+    COLLAB_TIME_WINDOW_SECONDS = 5.0
+    COLLAB_FEATURE_DIM = 32
+
+    SPECTROGRAM_BUFFER_SECONDS = 60
+    EXPORT_DPI = 150
+
     @classmethod
     def ensure_dirs(cls):
         os.makedirs(cls.DATA_DIR, exist_ok=True)
+        os.makedirs(cls.EXPORT_DIR, exist_ok=True)
