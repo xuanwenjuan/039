@@ -11,6 +11,8 @@ class AudioCapture:
         self.sample_rate = sample_rate or Config.SAMPLE_RATE
         self.channels = channels or Config.CHANNELS
         self.chunk_size = chunk_size or Config.CHUNK_SIZE
+        self.active_sample_rate = self.sample_rate
+        self.active_chunk_size = self.chunk_size
         self.format = pyaudio.paInt16
         self._pyaudio = None
         self._stream = None
@@ -18,6 +20,7 @@ class AudioCapture:
         self._is_running = False
         self._capture_thread = None
         self._device_index = None
+        self._switch_lock = threading.Lock()
 
     def list_loopback_devices(self):
         p = pyaudio.PyAudio()
@@ -53,48 +56,96 @@ class AudioCapture:
         p.terminate()
         return pyaudio.paDefaultInputDevice
 
+    def _open_stream(self, sample_rate, chunk_size):
+        if self._pyaudio is None:
+            self._pyaudio = pyaudio.PyAudio()
+        try:
+            if self._stream:
+                try:
+                    self._stream.stop_stream()
+                    self._stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+            with self._buffer_queue.mutex:
+                self._buffer_queue.queue.clear()
+            self._stream = self._pyaudio.open(
+                format=self.format,
+                channels=self.channels,
+                rate=int(sample_rate),
+                input=True,
+                input_device_index=self._device_index,
+                frames_per_buffer=int(chunk_size),
+            )
+            self.active_sample_rate = int(sample_rate)
+            self.active_chunk_size = int(chunk_size)
+            return True
+        except Exception as e:
+            print(f"[AudioCapture] 打开流失败 (sr={sample_rate}): {e}")
+            return False
+
     def start(self, device_index=None):
         if self._is_running:
             return
         self._device_index = device_index if device_index is not None else self.find_loopback_device()
-        self._pyaudio = pyaudio.PyAudio()
-        self._stream = self._pyaudio.open(
-            format=self.format,
-            channels=self.channels,
-            rate=self.sample_rate,
-            input=True,
-            input_device_index=self._device_index,
-            frames_per_buffer=self.chunk_size,
-        )
+        if not self._open_stream(self.sample_rate, self.chunk_size):
+            raise RuntimeError("无法打开音频输入流")
         self._is_running = True
         self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._capture_thread.start()
 
+    def switch_profile(self, sample_rate, chunk_size):
+        with self._switch_lock:
+            if not self._is_running:
+                return False
+            if int(sample_rate) == self.active_sample_rate and int(chunk_size) == self.active_chunk_size:
+                return True
+            return self._open_stream(sample_rate, chunk_size)
+
     def _capture_loop(self):
         while self._is_running:
             try:
-                data = self._stream.read(self.chunk_size, exception_on_overflow=False)
-                self._buffer_queue.put(data)
+                cs = self.active_chunk_size
+                if self._stream and cs > 0:
+                    data = self._stream.read(cs, exception_on_overflow=False)
+                    self._buffer_queue.put((data, self.active_sample_rate))
+                else:
+                    time.sleep(0.01)
             except OSError:
                 break
+            except Exception:
+                time.sleep(0.05)
 
-    def read_audio(self, duration_seconds):
-        samples_needed = int(self.sample_rate * duration_seconds)
+    def read_audio(self, duration_seconds, target_sample_rate=None):
+        target_sr = int(target_sample_rate or self.sample_rate)
         frames = []
         collected = 0
-        timeout = duration_seconds + 2.0
+        samples_needed = int(target_sr * duration_seconds)
+        timeout = duration_seconds + 3.0
         start = time.time()
 
         while collected < samples_needed:
             if time.time() - start > timeout:
                 break
             try:
-                raw = self._buffer_queue.get(timeout=0.1)
+                raw, orig_sr = self._buffer_queue.get(timeout=0.1)
                 arr = np.frombuffer(raw, dtype=np.int16)
                 if self.channels > 1:
                     arr = arr.reshape(-1, self.channels).mean(axis=1)
-                frames.append(arr.astype(np.float32) / 32768.0)
-                collected += len(arr)
+                mono = arr.astype(np.float32) / 32768.0
+                if orig_sr != target_sr and orig_sr > 0:
+                    try:
+                        import librosa
+                        mono = librosa.resample(mono, orig_sr=orig_sr, target_sr=target_sr)
+                    except Exception:
+                        ratio = target_sr / orig_sr
+                        n_out = int(len(mono) * ratio)
+                        if n_out > 0:
+                            idx = (np.arange(n_out) * orig_sr / target_sr).astype(int)
+                            idx = np.clip(idx, 0, len(mono) - 1)
+                            mono = mono[idx]
+                frames.append(mono)
+                collected += len(mono)
             except queue.Empty:
                 continue
 

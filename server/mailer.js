@@ -66,7 +66,9 @@ class Mailer {
       return false;
     }
 
-    const subject = `[ALERT] 音频侧信道检测异常 - ID:${alert.id} ${alert.timestamp}`;
+    const categoryLabel = alert.category_label || alert.category_key || "未知异常";
+    const categoryKey = alert.category_key || "unknown";
+    const subject = `[ALERT][${categoryKey}] 音频侧信道检测异常 - ID:${alert.id} ${alert.timestamp}`;
 
     let processList = "（空）";
     try {
@@ -80,6 +82,30 @@ class Mailer {
 
     const recent = alert.recent_similarities || "[]";
 
+    let fingerprint = null;
+    try {
+      if (alert.fingerprint_json) {
+        fingerprint =
+          typeof alert.fingerprint_json === "string"
+            ? JSON.parse(alert.fingerprint_json)
+            : alert.fingerprint_json;
+      }
+    } catch (_) {}
+
+    let fingerprintHtml = "";
+    let fingerprintText = "";
+    if (fingerprint && fingerprint.bands) {
+      fingerprintHtml = `<h3 style="margin-top:16px;">频带指纹分析:</h3><table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse;">
+        <tr><th>频带</th><th>范围</th><th>SNR (dB)</th><th>触发</th></tr>`;
+      fingerprintText = "频带指纹:\n";
+      for (const [name, info] of Object.entries(fingerprint.bands)) {
+        const hit = info.triggered ? "✓ 是" : "否";
+        fingerprintHtml += `<tr><td>${name}</td><td>${info.low_hz}-${info.high_hz} Hz</td><td>${info.snr_db.toFixed(2)}</td><td>${hit}</td></tr>`;
+        fingerprintText += `  ${name}  ${info.low_hz}-${info.high_hz}Hz  SNR=${info.snr_db.toFixed(2)}dB  ${info.triggered ? "✓" : "-"}\n`;
+      }
+      fingerprintHtml += `</table>`;
+    }
+
     const html = `
       <div style="font-family: Arial, sans-serif; max-width: 900px;">
         <h2 style="color:#c0392b;">⚠ 音频侧信道异常检测告警</h2>
@@ -88,9 +114,11 @@ class Mailer {
           <tr><td><b>时间</b></td><td>${alert.timestamp}</td></tr>
           <tr><td><b>相似度</b></td><td><b style="color:#c0392b;">${Number(alert.similarity).toFixed(4)}</b></td></tr>
           <tr><td><b>阈值</b></td><td>${Number(alert.threshold).toFixed(4)}</td></tr>
+          <tr><td><b>分类</b></td><td><b style="color:#c0392b;">${categoryLabel} (${categoryKey})</b></td></tr>
           <tr><td><b>最近窗口</b></td><td><code>${recent}</code></td></tr>
           <tr><td><b>进程数量</b></td><td>${alert.process_count || 0}</td></tr>
         </table>
+        ${fingerprintHtml}
 
         <h3 style="margin-top:24px;">进程树 Top 30:</h3>
         <pre style="background:#f5f5f5; padding:12px; border:1px solid #ddd; overflow-x:auto; max-height:500px;">${processList}</pre>
@@ -106,8 +134,9 @@ class Mailer {
 告警ID: ${alert.id}
 时间: ${alert.timestamp}
 相似度: ${Number(alert.similarity).toFixed(4)} / 阈值: ${Number(alert.threshold).toFixed(4)}
+分类: ${categoryLabel} (${categoryKey})
 进程数: ${alert.process_count || 0}
-
+${fingerprintText}
 Top 进程:
 ${processList}
 `.trim();

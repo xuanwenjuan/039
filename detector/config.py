@@ -10,6 +10,9 @@ class Config:
     FORMAT = "int16"
     CHUNK_SIZE = 1024
 
+    SAMPLE_RATE_IDLE = 8000
+    CHUNK_SIZE_IDLE = 512
+
     BASELINE_DURATION = 60
 
     WINDOW_SECONDS = 1.0
@@ -22,6 +25,23 @@ class Config:
     ANOMALY_WINDOW_COUNT = 3
 
     DB_PATH = os.path.join(DATA_DIR, "alerts.db")
+    LOG_PATH = os.path.join(DATA_DIR, "detector.log.jsonl")
+
+    IDLE_CPU_THRESHOLD = 5.0
+    IDLE_DISK_THRESHOLD_KB = 50.0
+    IDLE_TRIGGER_SECONDS = 120
+
+    FINGERPRINT_BANDS = {
+        "ransomware": (8000.0, 10000.0),
+        "bulk_read": (14000.0, 16000.0),
+    }
+    FINGERPRINT_BAND_SNR_DB = 6.0
+
+    ALERT_CATEGORIES = {
+        "ransomware": "加密勒索特征",
+        "bulk_read": "大批量压缩读取",
+        "unknown": "未知异常",
+    }
 
     @classmethod
     def ensure_dirs(cls):

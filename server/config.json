@@ -7,6 +7,9 @@
     "path": "../data/alerts.db",
     "pollIntervalMs": 1000
   },
+  "logs": {
+    "path": "../data/detector.log.jsonl"
+  },
   "mail": {
     "enabled": false,
     "cooldownMinutes": 1,
